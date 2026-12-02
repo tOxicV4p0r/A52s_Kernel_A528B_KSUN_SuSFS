@@ -1,0 +1,396 @@
+name: Build A52s SM-A528B Kernel (KSU-Next + SuSFS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+
+permissions:
+  contents: write
+
+jobs:
+  stock-baseline-crc:
+    name: Build Stock A528B 5.4.254 Baseline CRCs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio \
+            device-tree-compiler python3 python-is-python3 zip lz4 zstd git curl rsync
+          sudo apt-get install -y -qq libtinfo5 || sudo apt-get install -y -qq libncurses5 || true
+
+      - name: Checkout pure stock OSRC parent commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reset to unmodified stock OSRC commit
+        run: |
+          STOCK_SHA="$(git rev-list --max-parents=0 HEAD | head -n 1)"
+          echo "Checking out stock OSRC base commit: $STOCK_SHA"
+          git checkout --force "$STOCK_SHA"
+          git log -n 1 --oneline
+
+      - name: Download toolchains (AOSP Clang r383902b1 + GCC 4.9)
+        run: |
+          mkdir -p "$HOME/tc/clang"
+          curl -fsSL -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$HOME/tc/clang"
+          rm -f /tmp/clang.tar.gz
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            "$HOME/tc/gcc64"
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 \
+            "$HOME/tc/gcc32"
+
+      - name: Build stock vmlinux and extract baseline __crc_ table
+        run: |
+          export PATH="$HOME/tc/clang/bin:$HOME/tc/gcc64/bin:$HOME/tc/gcc32/bin:$PATH"
+          chmod +x tools/dtc security/samsung/defex_lsm/pack_rules 2>/dev/null || true
+          if ./tools/dtc --version >/dev/null 2>&1; then
+            DTC_BIN="$(pwd)/tools/dtc"
+          else
+            DTC_BIN="$(which dtc)"
+          fi
+
+          mkdir -p out_stock
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out_stock" \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            ARCH=arm64 \
+            CROSS_COMPILE="$HOME/tc/gcc64/bin/aarch64-linux-android-" \
+            CROSS_COMPILE_ARM32="$HOME/tc/gcc32/bin/arm-linux-androideabi-" \
+            REAL_CC="$HOME/tc/clang/bin/clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            LD=ld.lld \
+            DISABLE_WRAPPER=1 \
+            CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+            vendor/a52sxq_eur_open_defconfig
+
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out_stock" \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            ARCH=arm64 \
+            CROSS_COMPILE="$HOME/tc/gcc64/bin/aarch64-linux-android-" \
+            CROSS_COMPILE_ARM32="$HOME/tc/gcc32/bin/arm-linux-androideabi-" \
+            REAL_CC="$HOME/tc/clang/bin/clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            LD=ld.lld \
+            DISABLE_WRAPPER=1 \
+            CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+            vmlinux 2>&1 | tee stock_build.log
+
+          mkdir -p stock_dist
+          "$HOME/tc/clang/bin/llvm-nm" out_stock/vmlinux | awk '$2=="A" && $3 ~ /^__crc_/ {print $1, substr($3,7)}' | sort -k2 > stock_dist/stock_vmlinux_crcs.txt
+          wc -l stock_dist/stock_vmlinux_crcs.txt
+
+      - name: Upload stock baseline CRCs
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stock-baseline-crcs
+          path: stock_dist/stock_vmlinux_crcs.txt
+          retention-days: 7
+
+      - name: Upload stock build log on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: stock-baseline-failure-log
+          path: stock_build.log
+          retention-days: 7
+
+  build-ksun-susfs:
+    name: Build SM-A528B (a52sxq) A528BXXSBGYI3 KSU-Next + SuSFS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio \
+            device-tree-compiler python3 python-is-python3 zip lz4 zstd git curl rsync
+          sudo apt-get install -y -qq libtinfo5 || sudo apt-get install -y -qq libncurses5 || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download toolchains (AOSP Clang r383902b1 + GCC 4.9)
+        run: |
+          mkdir -p "$HOME/tc/clang"
+          curl -fsSL -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$HOME/tc/clang"
+          rm -f /tmp/clang.tar.gz
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            "$HOME/tc/gcc64"
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 \
+            "$HOME/tc/gcc32"
+          "$HOME/tc/clang/bin/clang" --version
+          "$HOME/tc/gcc64/bin/aarch64-linux-android-ld" --version | head -n 1
+
+      - name: Configure and verify defconfig
+        run: |
+          export PATH="$HOME/tc/clang/bin:$HOME/tc/gcc64/bin:$HOME/tc/gcc32/bin:$PATH"
+          chmod +x tools/dtc || true
+          if ./tools/dtc --version >/dev/null 2>&1; then
+            DTC_BIN="$(pwd)/tools/dtc"
+          else
+            DTC_BIN="$(which dtc)"
+          fi
+          echo "DTC_BIN=$DTC_BIN" >> "$GITHUB_ENV"
+
+          mkdir -p out
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            ARCH=arm64 \
+            CROSS_COMPILE="$HOME/tc/gcc64/bin/aarch64-linux-android-" \
+            CROSS_COMPILE_ARM32="$HOME/tc/gcc32/bin/arm-linux-androideabi-" \
+            REAL_CC="$HOME/tc/clang/bin/clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            LD=ld.lld \
+            DISABLE_WRAPPER=1 \
+            CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+            LOCALVERSION= \
+            vendor/a52sxq_eur_open_defconfig
+
+          echo "=== Verifying out/.config ==="
+          grep -E '^(CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_SUSFS|CONFIG_LOCALVERSION|CONFIG_MACH_A52SXQ|CONFIG_CFI_CLANG|CONFIG_MODVERSIONS|CONFIG_TMPFS_XATTR|# CONFIG_UH|# CONFIG_RKP|# CONFIG_KDP|# CONFIG_SECURITY_DEFEX|# CONFIG_PROCA|# CONFIG_FIVE|# CONFIG_HDM)' out/.config
+          grep -q '^CONFIG_MACH_A52SXQ_EUR_OPEN=y$' out/.config
+          grep -q '^CONFIG_CFI_CLANG=y$' out/.config
+          grep -q '^CONFIG_MODVERSIONS=y$' out/.config
+          grep -q '^CONFIG_TMPFS_XATTR=y$' out/.config
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_LOCALVERSION="-qgki-28575149-abA528BXXSBGYI3"$' out/.config
+          ! grep -q '^CONFIG_UH=y$' out/.config
+          ! grep -q '^CONFIG_RKP=y$' out/.config
+          ! grep -q '^CONFIG_KDP=y$' out/.config
+          ! grep -q '^CONFIG_KDP_CRED=y$' out/.config
+          ! grep -q '^CONFIG_KDP_NS=y$' out/.config
+          ! grep -q '^CONFIG_SECURITY_DEFEX=y$' out/.config
+          ! grep -q '^CONFIG_PROCA=y$' out/.config
+          ! grep -q '^CONFIG_FIVE=y$' out/.config
+          ! grep -q '^CONFIG_HDM=y$' out/.config
+
+      - name: Build kernel Image
+        run: |
+          export PATH="$HOME/tc/clang/bin:$HOME/tc/gcc64/bin:$HOME/tc/gcc32/bin:$PATH"
+          set -o pipefail
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" \
+            DTC_EXT="$DTC_BIN" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            ARCH=arm64 \
+            CROSS_COMPILE="$HOME/tc/gcc64/bin/aarch64-linux-android-" \
+            CROSS_COMPILE_ARM32="$HOME/tc/gcc32/bin/arm-linux-androideabi-" \
+            REAL_CC="$HOME/tc/clang/bin/clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            LD=ld.lld \
+            DISABLE_WRAPPER=1 \
+            CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+            LOCALVERSION= \
+            Image 2>&1 | tee build.log
+
+      - name: Verify kernel release string and symbols
+        run: |
+          test -s out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
+          cat out/include/generated/utsrelease.h
+          grep -q '"5.4.254-qgki-28575149-abA528BXXSBGYI3"' out/include/generated/utsrelease.h
+
+          for sym in \
+            kernelsu_init \
+            ksu_handle_sys_reboot \
+            ksu_handle_execveat_ksud \
+            ksu_handle_execveat_sucompat \
+            susfs_init \
+            susfs_add_sus_path \
+            susfs_set_priority_uid_filter; do
+            echo "Checking symbol: $sym"
+            grep -w "$sym" out/System.map
+          done
+
+      - name: Package Image and AnyKernel3 ZIP
+        run: |
+          mkdir -p dist
+          cp -f out/arch/arm64/boot/Image dist/Image
+          cp -f out/.config dist/defconfig_used.txt
+          cp -f out/include/generated/utsrelease.h dist/utsrelease.h
+          "$HOME/tc/clang/bin/llvm-nm" out/vmlinux | awk '$2=="A" && $3 ~ /^__crc_/ {print $1, substr($3,7)}' | sort -k2 > dist/vmlinux_crcs.txt
+          wc -l dist/vmlinux_crcs.txt
+          cp -f out/System.map dist/System.map
+          (cd dist && sha256sum Image > Image.sha256)
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/AnyKernel3
+          rm -rf /tmp/AnyKernel3/.git
+          cat << 'AK3EOF' > /tmp/AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## Samsung Galaxy A52s 5G (SM-A528B / a52sxq / One UI 6.1 A528BXXSBGYI3)
+
+          properties() { '
+          kernel.string=A52s Stock 5.4.254 (KSU-Next v3.4.0 + SuSFS v2.4.0)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a52sxq
+          device.name2=SM-A528B
+          supported.versions=14
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AK3EOF
+          sed -i 's/^          //' /tmp/AnyKernel3/anykernel.sh
+
+          cp -f out/arch/arm64/boot/Image /tmp/AnyKernel3/Image
+          ZIP_NAME="A52s_A528BXXSBGYI3-5.4.254-KSUN-v3.4.0-SuSFS-v2.4.0-AK3-$(date -u +%Y%m%d).zip"
+          (cd /tmp/AnyKernel3 && zip -r9 "$OLDPWD/dist/$ZIP_NAME" . -x '*.git*')
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: A52s_A528BXXSBGYI3-KSUN-SuSFS
+          path: dist/
+          retention-days: 14
+
+      - name: Upload build log on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-failure-log
+          path: |
+            build.log
+            out/.config
+          retention-days: 7
+
+  verify-kabi:
+    name: Verify 100% Stock kABI Compatibility (camera.ko + all vendor .ko)
+    needs: [stock-baseline-crc, build-ksun-susfs]
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout symbol lists
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download stock baseline CRCs
+        uses: actions/download-artifact@v4
+        with:
+          name: stock-baseline-crcs
+          path: crc_check/
+
+      - name: Download KSU-Next + SuSFS CRCs
+        uses: actions/download-artifact@v4
+        with:
+          name: A52s_A528BXXSBGYI3-KSUN-SuSFS
+          path: crc_check/ksun/
+
+      - name: Compare CRCs against stock baseline
+        run: |
+          python3 - << 'PYEOF'
+          import sys
+          from pathlib import Path
+
+          def load_crcs(path):
+              d = {}
+              for line in Path(path).read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  crc_hex, sym = line.split(None, 1)
+                  d[sym] = int(crc_hex, 16) & 0xFFFFFFFF
+              return d
+
+          stock = load_crcs("crc_check/stock_vmlinux_crcs.txt")
+          ksun = load_crcs("crc_check/ksun/vmlinux_crcs.txt")
+          print(f"Stock vmlinux __crc_ count: {len(stock)}")
+          print(f"KSU-N vmlinux __crc_ count: {len(ksun)}")
+
+          def check_list(label, list_path):
+              syms = [s.strip() for s in Path(list_path).read_text(encoding="utf-8").splitlines() if s.strip()]
+              matched = 0
+              missing_stock = []
+              missing_ksun = []
+              mismatched = []
+              for s in syms:
+                  if s not in stock:
+                      missing_stock.append(s)
+                      continue
+                  if s not in ksun:
+                      missing_ksun.append((s, stock[s]))
+                  elif ksun[s] != stock[s]:
+                      mismatched.append((s, stock[s], ksun[s]))
+                  else:
+                      matched += 1
+              total_in_stock = len(syms) - len(missing_stock)
+              print(f"\n=== {label}: matched {matched} / {total_in_stock} (not in stock vmlinux: {len(missing_stock)}) ===")
+              if missing_ksun:
+                  print(f"MISSING in KSU-N ({len(missing_ksun)}):")
+                  for s, c in missing_ksun[:30]:
+                      print(f"  {s}: stock=0x{c:08x}")
+              if mismatched:
+                  print(f"MISMATCHED in KSU-N ({len(mismatched)}):")
+                  for s, sc, kc in mismatched[:30]:
+                      print(f"  {s}: stock=0x{sc:08x} vs ksun=0x{kc:08x}")
+              return len(missing_ksun) + len(mismatched)
+
+          err_cam = check_list("camera.ko imported symbols", ".github/camera_ko_symbols.txt")
+          err_all = check_list("ALL vendor .ko imported symbols", ".github/vendor_ko_symbols.txt")
+
+          # Also summarize overall vmlinux symbol diffs
+          common = set(stock) & set(ksun)
+          diff_all = [s for s in sorted(common) if stock[s] != ksun[s]]
+          print(f"\n=== Global vmlinux summary: {len(common) - len(diff_all)} / {len(common)} common symbols identical, {len(diff_all)} differ ===")
+          for s in diff_all[:30]:
+              print(f"  GLOBAL DIFF: {s}: stock=0x{stock[s]:08x} vs ksun=0x{ksun[s]:08x}")
+
+          if err_cam > 0 or err_all > 0:
+              sys.exit(1)
+          PYEOF
